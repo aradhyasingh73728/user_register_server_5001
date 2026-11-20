@@ -1506,11 +1506,14 @@ app.post("/api/reset-password", async (req, res) => {
 
 // ==========================================
 // GOOGLE LOGIN / REGISTER
+// mode = "register" -> agar account pehle se hai to
+//        ACCOUNT_EXISTS error (login page par jane ko bolega)
+// mode = "login"    -> pehle jaisa behavior
 // ==========================================
 
 app.post("/api/google-login", async (req, res) => {
   try {
-    const { credential } = req.body || {};
+    const { credential, mode } = req.body || {};
 
     if (!GOOGLE_CLIENT_ID || !googleClient) {
       return res.status(500).json({
@@ -1606,6 +1609,18 @@ app.post("/api/google-login", async (req, res) => {
           error: "Please verify your email using the registration OTP first.",
           requiresVerification: true,
           email: cleanEmail,
+        });
+      }
+
+      // REGISTER PAGE SE AAYA AUR ACCOUNT PEHLE SE BANA HUA HAI
+      if (mode === "register") {
+        console.log("GOOGLE REGISTER BLOCKED - ALREADY REGISTERED:", cleanEmail);
+
+        return res.status(409).json({
+          success: false,
+          code: "ACCOUNT_EXISTS",
+          error:
+            "You are already registered with this Gmail. Please go to the Login page to login.",
         });
       }
 
