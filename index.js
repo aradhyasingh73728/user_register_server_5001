@@ -62,6 +62,18 @@ if (!SUPPORT_JWT_SECRET || SUPPORT_JWT_SECRET.length < 32) {
   process.exit(1);
 }
 
+// ==========================================
+// ADMIN JWT SECRET
+// (requireAdmin isi ko use karta hai, isko delete mat karna)
+// ==========================================
+
+const ADMIN_JWT_SECRET = process.env.JWT_SECRET;
+
+if (!ADMIN_JWT_SECRET || ADMIN_JWT_SECRET.length < 32) {
+  console.error("❌ JWT_SECRET missing or too short in .env");
+  process.exit(1);
+}
+
 const generatePlayerToken = (user) => {
   return jwt.sign(
     {
@@ -280,6 +292,18 @@ const saveUserDevice = async (deviceInfo, profileId) => {
   }
 
   console.log("RAW INSTALLATION ID SAVED:", deviceInfo.installationId);
+};
+
+// ==========================================
+// SAVE USER DEVICE IN BACKGROUND
+// Login/verify ka response device history ka wait nahi karta
+// (speed ke liye). Fail ho to sirf log hota hai, login nahi rukta.
+// ==========================================
+
+const saveUserDeviceInBackground = (deviceInfo, profileId) => {
+  saveUserDevice(deviceInfo, profileId).catch((err) => {
+    console.error("❌ DEVICE HISTORY SAVE FAILED:", profileId, err.message);
+  });
 };
 
 // ==========================================
@@ -504,19 +528,119 @@ app.use(
   })
 );
 
+// Response compression (speed). Package install na ho to server
+// normal chalta rahega, sirf compression band rahega.
+// Install: npm i compression
+try {
+  const { default: compression } = await import("compression");
+
+  app.use(compression());
+
+  console.log("✅ Response compression active");
+} catch {
+  console.log("⚠️ 'compression' package not installed (npm i compression)");
+}
+
 app.use(express.json());
+
+// ==========================================
+// RATE LIMITING (bina extra package ke, memory me)
+// Brute force aur OTP/email spam rokne ke liye.
+// ==========================================
+
+const createRateLimiter = ({ windowMs, max, keyFn, message }) => {
+  const hits = new Map(); // key -> { count, resetAt }
+
+  const cleanup = setInterval(() => {
+    const now = Date.now();
+
+    for (const [key, entry] of hits) {
+      if (entry.resetAt <= now) hits.delete(key);
+    }
+  }, windowMs);
+
+  if (typeof cleanup.unref === "function") cleanup.unref();
+
+  return (req, res, next) => {
+    const now = Date.now();
+    const key = keyFn(req);
+
+    let entry = hits.get(key);
+
+    if (!entry || entry.resetAt <= now) {
+      entry = { count: 0, resetAt: now + windowMs };
+      hits.set(key, entry);
+    }
+
+    entry.count += 1;
+
+    if (entry.count > max) {
+      res.set("Retry-After", String(Math.ceil((entry.resetAt - now) / 1000)));
+
+      return res.status(429).json({
+        success: false,
+        error: message,
+        message,
+      });
+    }
+
+    next();
+  };
+};
+
+const ipEmailKey = (req) =>
+  `${req.ip}:${String(req.body?.email || "").toLowerCase().trim()}`;
+
+const ipKey = (req) => String(req.ip);
+
+// Login: ek IP + ek email par 15 min me 10 try
+const loginLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: ipEmailKey,
+  message: "Too many login attempts. Please try again after 15 minutes.",
+});
+
+// Google login: ek IP par 15 min me 30 try
+const googleLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 30,
+  keyFn: ipKey,
+  message: "Too many attempts. Please try again after some time.",
+});
+
+// Register: ek IP par 1 ghante me 20 try
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 20,
+  keyFn: ipKey,
+  message: "Too many registration attempts. Please try again later.",
+});
+
+// OTP verify / resend / reset: ek IP + email par 15 min me 20 try
+const otpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  keyFn: ipEmailKey,
+  message: "Too many attempts. Please try again after 15 minutes.",
+});
+
+// Forgot password email: ek IP + email par 15 min me 10 try
+const forgotLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: ipEmailKey,
+  message: "Too many reset requests. Please try again after 15 minutes.",
+});
 
 // ==========================================
 // ADMIN JWT AUTHENTICATION
 // WITH INDIVIDUAL SESSION VALIDATION
+// + 10 sec session cache (har request par DB check nahi)
 // ==========================================
 
-const ADMIN_JWT_SECRET = process.env.JWT_SECRET;
-
-if (!ADMIN_JWT_SECRET || ADMIN_JWT_SECRET.length < 32) {
-  console.error("JWT_SECRET missing or too short");
-  process.exit(1);
-}
+const adminSessionCache = new Map(); // sid -> expiresAt
+const ADMIN_SESSION_CACHE_MS = 10 * 1000;
 
 const requireAdmin = async (req, res, next) => {
   try {
@@ -551,40 +675,54 @@ const requireAdmin = async (req, res, next) => {
       });
     }
 
-    // STEP 3: Check session in Supabase
-    const { data: session, error } = await supabase
-      .from("admin_sessions")
-      .select("id, admin_id, is_revoked")
-      .eq("id", decoded.sid)
-      .maybeSingle();
+    // STEP 3: Session recently verify hua hai to DB skip
+    const cachedUntil = adminSessionCache.get(decoded.sid);
 
-    if (error) {
-      console.error("ADMIN SESSION CHECK ERROR:", error.message);
+    if (!cachedUntil || cachedUntil <= Date.now()) {
+      const { data: session, error } = await supabase
+        .from("admin_sessions")
+        .select("id, admin_id, is_revoked")
+        .eq("id", decoded.sid)
+        .maybeSingle();
 
-      return res.status(500).json({
-        success: false,
-        message: "Could not verify admin session",
-      });
+      if (error) {
+        console.error("ADMIN SESSION CHECK ERROR:", error.message);
+
+        return res.status(500).json({
+          success: false,
+          message: "Could not verify admin session",
+        });
+      }
+
+      if (!session) {
+        adminSessionCache.delete(decoded.sid);
+
+        return res.status(401).json({
+          success: false,
+          message: "Admin session not found. Please login again.",
+        });
+      }
+
+      if (session.is_revoked === true) {
+        adminSessionCache.delete(decoded.sid);
+
+        return res.status(401).json({
+          success: false,
+          message: "Your session has been revoked. Please login again.",
+          code: "SESSION_REVOKED",
+        });
+      }
+
+      // Sirf valid session cache hoga
+      if (adminSessionCache.size > 500) adminSessionCache.clear();
+
+      adminSessionCache.set(
+        decoded.sid,
+        Date.now() + ADMIN_SESSION_CACHE_MS
+      );
     }
 
-    // STEP 4: Session must exist
-    if (!session) {
-      return res.status(401).json({
-        success: false,
-        message: "Admin session not found. Please login again.",
-      });
-    }
-
-    // STEP 5: Reject revoked session
-    if (session.is_revoked === true) {
-      return res.status(401).json({
-        success: false,
-        message: "Your session has been revoked. Please login again.",
-        code: "SESSION_REVOKED",
-      });
-    }
-
-    // STEP 6: Allow request
+    // STEP 4: Allow request
     req.admin = decoded;
 
     next();
@@ -777,8 +915,6 @@ app.get("/api/my-balance", async (req, res) => {
 
     const balance = data?.balance || 0;
 
-    console.log("💰 BALANCE FETCH:", profileId, "→ ₹", balance);
-
     res.json({ balance });
   } catch (err) {
     console.error("❌ BALANCE ERROR:", err);
@@ -827,9 +963,9 @@ const initCounter = async () => {
 // REGISTER
 // ==========================================
 
-app.post("/api/register", async (req, res) => {
+app.post("/api/register", registerLimiter, async (req, res) => {
   try {
-    const { email, username, password } = req.body;
+    const { email, username, password } = req.body || {};
 
     // DEVICE RESTRICTION CHECK
     const deviceInfo = getDeviceInfo(req);
@@ -853,7 +989,14 @@ app.post("/api/register", async (req, res) => {
 
     console.log("📥 Register attempt:", { email, username });
 
-    if (!email || !username || !password) {
+    if (
+      typeof email !== "string" ||
+      typeof username !== "string" ||
+      typeof password !== "string" ||
+      !email.trim() ||
+      !username.trim() ||
+      !password.trim()
+    ) {
       return res.status(400).json({
         error: "Email, username & password required",
       });
@@ -862,6 +1005,12 @@ app.post("/api/register", async (req, res) => {
     const cleanEmail = email.toLowerCase().trim();
     const cleanUsername = username.trim();
     const cleanPassword = password.trim();
+
+    if (cleanPassword.length < 8) {
+      return res.status(400).json({
+        error: "Password must be at least 8 characters long",
+      });
+    }
 
     // --------------------------------------
     // CHECK EXISTING USER
@@ -882,15 +1031,41 @@ app.post("/api/register", async (req, res) => {
     }
 
     if (existingUser) {
-      if (!existingUser.verified) {
+      if (existingUser.verified) {
+        return res.status(400).json({
+          error: "Email already registered",
+        });
+      }
+
+      // Unverified account: agar OTP abhi valid hai to user wahi complete kare.
+      const pendingOtp = otpStore.get(cleanEmail);
+
+      if (pendingOtp && Date.now() < pendingOtp.expiresAt) {
         return res.status(400).json({
           error: "Email registered but not verified. Please request a new OTP.",
         });
       }
 
-      return res.status(400).json({
-        error: "Email already registered",
-      });
+      // OTP expire ho gaya ya server restart se ud gaya:
+      // purana unverified record hata ke fresh registration hone do
+      // (nahi to user hamesha ke liye atak jata hai).
+      const { error: staleDeleteError } = await supabase
+        .from("registeruser")
+        .delete()
+        .eq("id", existingUser.id)
+        .eq("verified", false);
+
+      if (staleDeleteError) {
+        console.error("💥 Stale unverified delete error:", staleDeleteError.message);
+
+        return res.status(500).json({
+          error: "Could not restart registration. Please try again.",
+        });
+      }
+
+      otpStore.delete(cleanEmail);
+
+      console.log("🧹 STALE UNVERIFIED RECORD REMOVED:", existingUser.profile_id);
     }
 
     // --------------------------------------
@@ -1038,9 +1213,9 @@ app.post("/api/register", async (req, res) => {
 // VERIFY REGISTRATION OTP
 // ==========================================
 
-app.post("/api/verify-otp", async (req, res) => {
+app.post("/api/verify-otp", otpLimiter, async (req, res) => {
   try {
-    const { email, otp } = req.body;
+    const { email, otp } = req.body || {};
 
     if (!email || !otp) {
       return res.status(400).json({
@@ -1048,7 +1223,7 @@ app.post("/api/verify-otp", async (req, res) => {
       });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
     const cleanOtp = otp.toString().trim();
 
     const stored = otpStore.get(cleanEmail);
@@ -1153,7 +1328,8 @@ app.post("/api/verify-otp", async (req, res) => {
     const finalUser = statusCheck.user;
 
     // Registration ke original device ki details save hongi
-    await saveUserDevice(stored.deviceInfo, finalUser.profile_id);
+    // (background me, response ka wait nahi)
+    saveUserDeviceInBackground(stored.deviceInfo, finalUser.profile_id);
 
     otpStore.delete(cleanEmail);
 
@@ -1184,9 +1360,9 @@ app.post("/api/verify-otp", async (req, res) => {
 // RESEND REGISTRATION OTP
 // ==========================================
 
-app.post("/api/resend-otp", async (req, res) => {
+app.post("/api/resend-otp", otpLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
+    const { email } = req.body || {};
 
     if (!email) {
       return res.status(400).json({
@@ -1194,7 +1370,7 @@ app.post("/api/resend-otp", async (req, res) => {
       });
     }
 
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
 
     // --------------------------------------
     // FIND USER
@@ -1313,9 +1489,12 @@ app.post("/api/resend-otp", async (req, res) => {
 // FORGOT PASSWORD - SEND RESET OTP
 // ==========================================
 
-app.post("/api/forgot-password", async (req, res) => {
+app.post("/api/forgot-password", forgotLimiter, async (req, res) => {
   try {
-    const email = req.body.email?.toLowerCase().trim();
+    const email =
+      typeof req.body?.email === "string"
+        ? req.body.email.toLowerCase().trim()
+        : "";
 
     if (!email) {
       return res.status(400).json({
@@ -1409,11 +1588,19 @@ app.post("/api/forgot-password", async (req, res) => {
 // RESET PASSWORD - VERIFY OTP AND UPDATE
 // ==========================================
 
-app.post("/api/reset-password", async (req, res) => {
+app.post("/api/reset-password", otpLimiter, async (req, res) => {
   try {
-    const email = req.body.email?.toLowerCase().trim();
-    const otp = req.body.otp?.toString().trim();
-    const newPassword = req.body.newPassword?.trim();
+    const email =
+      typeof req.body?.email === "string"
+        ? req.body.email.toLowerCase().trim()
+        : "";
+
+    const otp = req.body?.otp?.toString().trim();
+
+    const newPassword =
+      typeof req.body?.newPassword === "string"
+        ? req.body.newPassword.trim()
+        : "";
 
     if (!email || !otp || !newPassword) {
       return res.status(400).json({
@@ -1463,13 +1650,36 @@ app.post("/api/reset-password", async (req, res) => {
     }
 
     // --------------------------------------
+    // CURRENT TOKEN VERSION
+    // Password reset ke baad purane sessions/tokens band karne ke liye
+    // --------------------------------------
+
+    const { data: currentUser, error: currentUserError } = await supabase
+      .from("registeruser")
+      .select("token_version")
+      .eq("email", email)
+      .eq("profile_id", stored.profileId)
+      .eq("verified", true)
+      .single();
+
+    if (currentUserError || !currentUser) {
+      console.error("❌ RESET PASSWORD LOOKUP ERROR:", currentUserError?.message);
+
+      return res.status(500).json({
+        error: "Could not update password",
+      });
+    }
+
+    // --------------------------------------
     // UPDATE PASSWORD (plain, same format)
+    // + token_version badhao taaki purane login sessions revoke ho jayein
     // --------------------------------------
 
     const { data: updatedUser, error: updateError } = await supabase
       .from("registeruser")
       .update({
         "User Password": newPassword,
+        token_version: Number(currentUser.token_version || 0) + 1,
       })
       .eq("email", email)
       .eq("profile_id", stored.profileId)
@@ -1511,7 +1721,7 @@ app.post("/api/reset-password", async (req, res) => {
 // mode = "login"    -> pehle jaisa behavior
 // ==========================================
 
-app.post("/api/google-login", async (req, res) => {
+app.post("/api/google-login", googleLimiter, async (req, res) => {
   try {
     const { credential, mode } = req.body || {};
 
@@ -1724,8 +1934,8 @@ app.post("/api/google-login", async (req, res) => {
       console.log("GOOGLE ACCOUNT CREATED:", profile_id, cleanEmail);
     }
 
-    // DEVICE HISTORY
-    await saveUserDevice(deviceInfo, activeUser.profile_id);
+    // DEVICE HISTORY (background me, response ka wait nahi)
+    saveUserDeviceInBackground(deviceInfo, activeUser.profile_id);
 
     // SAME RESPONSE FORMAT AS PASSWORD LOGIN
     const { "User Password": _password, ...safeUser } = activeUser;
@@ -1752,11 +1962,16 @@ app.post("/api/google-login", async (req, res) => {
 // NORMAL EMAIL + PASSWORD LOGIN
 // ==========================================
 
-app.post("/api/login", async (req, res) => {
+app.post("/api/login", loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body || {};
 
-    if (!email || !password) {
+    if (
+      typeof email !== "string" ||
+      typeof password !== "string" ||
+      !email.trim() ||
+      !password.trim()
+    ) {
       return res.status(400).json({
         success: false,
         error: "Email and password are required.",
@@ -1773,7 +1988,15 @@ app.post("/api/login", async (req, res) => {
       });
     }
 
-    const deviceCheck = await checkBannedDevice(deviceInfo.installationId);
+    // Device ban check aur user lookup ek saath (parallel) - speed ke liye
+    const [deviceCheck, userResult] = await Promise.all([
+      checkBannedDevice(deviceInfo.installationId),
+      supabase
+        .from("registeruser")
+        .select("*")
+        .eq("email", email.toLowerCase().trim())
+        .maybeSingle(),
+    ]);
 
     if (deviceCheck.blocked) {
       return res.status(403).json({
@@ -1783,12 +2006,7 @@ app.post("/api/login", async (req, res) => {
       });
     }
 
-    // FIND USER
-    const { data: user, error } = await supabase
-      .from("registeruser")
-      .select("*")
-      .eq("email", email.toLowerCase().trim())
-      .maybeSingle();
+    const { data: user, error } = userResult;
 
     if (error) {
       console.error("❌ LOGIN DB ERROR:", error.message);
@@ -1806,8 +2024,18 @@ app.post("/api/login", async (req, res) => {
       });
     }
 
+    // Google account (password null) par password se login kabhi allow nahi
+    const storedPassword = user["User Password"];
+
+    if (typeof storedPassword !== "string" || !storedPassword.trim()) {
+      return res.status(401).json({
+        success: false,
+        error: "This account uses Google login. Please login with Google.",
+      });
+    }
+
     // Plain password compare
-    if ((user["User Password"] || "").trim() !== password.trim()) {
+    if (storedPassword.trim() !== password.trim()) {
       return res.status(401).json({
         success: false,
         error: "Invalid password",
@@ -1838,8 +2066,8 @@ app.post("/api/login", async (req, res) => {
 
     const activeUser = statusCheck.user;
 
-    // DEVICE HISTORY
-    await saveUserDevice(deviceInfo, activeUser.profile_id);
+    // DEVICE HISTORY (background me, response ka wait nahi)
+    saveUserDeviceInBackground(deviceInfo, activeUser.profile_id);
 
     // Password response mein kabhi nahi bhejna
     const { "User Password": _password, ...safeUser } = activeUser;
@@ -1996,7 +2224,6 @@ app.post(
 // ADMIN USERS
 // ==========================================
 
-// GET ALL USERS FOR ADMIN
 app.get("/api/admin/users", requireAdmin, async (req, res) => {
   try {
     const { data, error } = await supabase
@@ -2006,6 +2233,8 @@ app.get("/api/admin/users", requireAdmin, async (req, res) => {
         profile_id,
         username,
         email,
+        balance,
+        register_time_ist,
         verified,
         account_status,
         suspended_until,
@@ -2020,6 +2249,8 @@ app.get("/api/admin/users", requireAdmin, async (req, res) => {
         message: error.message,
       });
     }
+
+    res.set("Cache-Control", "no-store");
 
     return res.json({
       success: true,
@@ -2095,6 +2326,7 @@ initCounter().then(() => {
 
     console.log("✅ Supabase connected");
     console.log("✅ CORS active");
+    console.log("✅ Rate limiting active");
     console.log("✅ MY-BALANCE endpoint active");
     console.log("✅ OTP verification active");
     console.log("✅ Password reset endpoints active");
